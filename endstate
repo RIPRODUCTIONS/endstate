@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# endstate: prove "done / live / sent / merged" by checking the end state, never a summary of it.
+# SPDX-License-Identifier: MIT (see LICENSE)
+#
+# Every check runs a known-positive control in the same breath, so a broken instrument reports
+# UNDETERMINED instead of passing for an answer. Run `endstate --help` for usage.
+set -uo pipefail
+
+VERSION=1.0.0
+# FIPS 180-2 test vector sha256("abc"). The file check's hasher must reproduce it before it is trusted.
+ABC_SHA256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+NL='
+'
+TMP_DIR=""
+SELFTEST_DIR=""
+trap '[ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"; [ -z "$SELFTEST_DIR" ] || rm -rf "$SELFTEST_DIR"' EXIT
+
+usage() {
+  cat <<'EOF'
+endstate - prove "done / live / sent / merged" by checking the end state.
+
+Usage:
+  endstate http URL CODE ["TEXT"]  URL answers CODE (after redirects) and its body contains TEXT
+  endstate file PATH SHA256        PATH is a regular file with exactly this sha256
+  endstate git REPO BRANCH SHA     commit SHA is on BRANCH at REPO's remote (pushed or merged)
+  endstate --control               one live check that must pass (example.com, 200, "Example Domain")
+  endstate --self-test             offline test of every check: curl is stubbed, no network
+  endstate --help | --version
+
+Exit codes:
+  0  VERIFIED      the end state matches the claim
+  1  FAIL          it does not; the line says why
+  2  UNDETERMINED  could not tell: unreachable, an error, bad usage or a failed control. Never a pass.
+
+Environment:
+  ENDSTATE_TIMEOUT       http timeout in whole seconds (default 20)
+  ENDSTATE_REMOTE        git remote to ask (default origin)
+  ENDSTATE_CONTROL_URL   page --control fetches (default https://example.com/)
+  ENDSTATE_CONTROL_TEXT  text that page must contain (default "Example Domain")
+EOF
+}
+
+verified()    { printf 'VERIFIED: %s\n' "$*"; exit 0; }
+fail()        { printf 'FAIL: %s\n' "$*"; exit 1; }
+undet()       { printf 'UNDETERMINED: %s\n' "$*"; exit 2; }
+usage_error() { usage >&2; undet "usage: $* (see endstate --help)"; }
+
+lower()      { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+first_line() { local l=""; IFS= read -r l <"$1" || true; printf '%s' "$l"; }
+mk_tmp()     { TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/endstate.XXXXXX")" || undet "could not create a temp directory"; }
+
+# <file> <text>: 0 found, 1 not found, 2 error. Fixed string, byte for byte.
+contains() { LC_ALL=C grep -qF -e "$2" -- "$1"; }
+
+# stdin -> lowercase hex digest. Returns 127 when no hasher is installed.
+sha256_of() {
+  local out
+  if command -v sha256sum >/dev/null 2>&1; then out="$(sha256sum)" || return 1
+  elif command -v shasum >/dev/null 2>&1; then out="$(shasum -a 256)" || return 1
+  elif command -v openssl >/dev/null 2>&1; then out="$(openssl dgst -sha256)" || return 1; out="${out##*= }"
+  else return 127
+  fi
+  lower "${out%% *}"
+}
+
+http_check() {  # <label> <url> <code> [text]
+  local label=$1 url=$2 want=$3 has_text=0 text="" timeout out rc code msg marker bytes
+  if [ $# -ge 4 ]; then has_text=1; text=$4; fi
+  case "$url" in http://?*|https://?*) ;; *) undet "${label}URL must start with http:// or https://, got '$url'";; esac
+  case "$want" in [1-5][0-9][0-9]) ;; *) undet "${label}CODE must be a 3-digit HTTP status, got '$want'";; esac
+  if [ "$has_text" = 1 ]; then
+    [ -n "$text" ] || undet "${label}TEXT is empty, and empty text matches every page"
+    case "$text" in *"$NL"*) undet "${label}TEXT must be one line (grep would accept any one of its lines)";; esac
+  fi
+  timeout="${ENDSTATE_TIMEOUT:-20}"
+  case "$timeout" in ''|*[!0-9]*|0) undet "ENDSTATE_TIMEOUT must be a whole number of seconds, got '$timeout'";; esac
+  command -v curl >/dev/null 2>&1 || undet "curl is not installed"
+  mk_tmp
+  out="$(curl -sS -L --proto '=http,https' --proto-redir '=http,https' --max-time "$timeout" \
+    -o "$TMP_DIR/body" -w 'endstate-status:%{http_code}' "$url" 2>"$TMP_DIR/err")"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    msg="$(first_line "$TMP_DIR/err")"
+    undet "${label}could not fetch $url (curl exit $rc${msg:+: $msg})"
+  fi
+  # Control: the status must arrive through our own write-out marker, as a real 3-digit code.
+  case "$out" in
+    endstate-status:[1-5][0-9][0-9]) code="${out#endstate-status:}" ;;
+    *) undet "${label}curl reported no HTTP status for $url (write-out was '$out')" ;;
+  esac
+  [ -e "$TMP_DIR/body" ] || : >"$TMP_DIR/body"  # curl writes no file for an empty body
+  [ "$code" = "$want" ] || fail "${label}$url returned $code, wanted $want"
+  if [ "$has_text" = 0 ]; then
+    case "$code" in
+      2*) verified "${label}$url -> $code (status only: a soft-404 page answers $code too, so add text from the page)" ;;
+      *) verified "${label}$url -> $code (status only)" ;;
+    esac
+  fi
+  # Controls: the matcher must find a marker planted in a copy of this body, and must not find it in the body.
+  marker="endstate-control-$$-$RANDOM-$RANDOM"
+  { cat "$TMP_DIR/body"; printf '\n%s\n' "$marker"; } >"$TMP_DIR/planted"
+  contains "$TMP_DIR/planted" "$marker" ||
+    undet "${label}the text matcher missed a planted marker (known-positive control), so its answer for \"$text\" means nothing"
+  contains "$TMP_DIR/body" "$marker"; rc=$?
+  [ "$rc" -eq 1 ] || undet "${label}the text matcher found a marker that is not there (known-negative control, exit $rc)"
+  contains "$TMP_DIR/body" "$text"; rc=$?
+  case "$rc" in
+    0) verified "${label}$url -> $code, contains \"$text\"" ;;
+    1) bytes="$(wc -c <"$TMP_DIR/body" | tr -d ' ')"
+       fail "${label}$url -> $code, but its $bytes-byte body lacks \"$text\" (a soft-404 or the wrong page?)" ;;
+    *) undet "${label}grep failed while searching the body of $url (exit $rc)" ;;
+  esac
+}
+
+file_check() {  # <path> <sha256>
+  local p=$1 want have size rc
+  want="$(lower "$2")"
+  case "$want" in ''|*[!0-9a-f]*) undet "SHA256 must be 64 hex characters, got '$2'";; esac
+  [ "${#want}" -eq 64 ] || undet "SHA256 must be 64 hex characters, got ${#want}: '$2'"
+  # Control: the hasher must reproduce the published digest of "abc".
+  have="$(printf 'abc' | sha256_of)"; rc=$?
+  [ "$rc" -ne 127 ] || undet "no sha256 tool found (sha256sum, shasum or openssl)"
+  if [ "$rc" -ne 0 ] || [ "$have" != "$ABC_SHA256" ]; then
+    undet "the sha256 tool failed its control: sha256(\"abc\") came out as '${have:-nothing}'"
+  fi
+  [ -e "$p" ] || fail "$p does not exist"
+  [ -f "$p" ] || fail "$p is not a regular file"
+  [ -r "$p" ] || undet "$p exists but cannot be read"
+  size="$(wc -c <"$p" | tr -d ' ')"
+  have="$(sha256_of <"$p")" || undet "could not hash $p"
+  [ "$have" = "$want" ] || fail "$p ($size bytes) has sha256 $have, wanted $want"
+  verified "$p sha256 matches ($size bytes)"
+}
+
+git_check() {  # <repo> <branch> <sha>
+  local repo=$1 branch=$2 sha remote out rc n tip fetched full shallow
+  remote="${ENDSTATE_REMOTE:-origin}"
+  sha="$(lower "$3")"
+  case "$sha" in ''|*[!0-9a-f]*) undet "SHA must be a hex commit id, got '$3'";; esac
+  if [ "${#sha}" -lt 7 ] || [ "${#sha}" -gt 64 ]; then undet "SHA must be 7 to 64 hex characters, got '$3'"; fi
+  command -v git >/dev/null 2>&1 || undet "git is not installed"
+  [ -d "$repo" ] || undet "$repo is not a directory"
+  git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || undet "$repo is not a git repository"
+  git -C "$repo" check-ref-format --branch "$branch" >/dev/null 2>&1 || undet "'$branch' is not a valid branch name"
+  git -C "$repo" remote get-url "$remote" >/dev/null 2>&1 || undet "$repo has no remote named '$remote' (set ENDSTATE_REMOTE)"
+  export GIT_TERMINAL_PROMPT=0  # a credential prompt must fail fast, never hang an agent's shell
+  if [ -z "${GIT_SSH_COMMAND:-}${GIT_SSH:-}" ] && [ -z "$(git -C "$repo" config --get core.sshCommand 2>/dev/null)" ]; then
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+  fi
+  mk_tmp
+  # Ask the remote itself: a local origin/BRANCH ref can be hours stale.
+  out="$(git -C "$repo" ls-remote "$remote" 'refs/heads/*' 2>"$TMP_DIR/err")"; rc=$?
+  [ "$rc" -eq 0 ] || undet "could not list branches on '$remote' (git exit $rc: $(first_line "$TMP_DIR/err"))"
+  n="$(printf '%s\n' "$out" | awk -F'\t' '$2 ~ /^refs\/heads\// {c++} END {print c+0}')"
+  # Control: a remote that lists no branches at all looks exactly like a query that silently failed.
+  [ "$n" -gt 0 ] || undet "'$remote' listed no branches at all; an empty answer and a broken query look the same"
+  tip="$(printf '%s\n' "$out" | awk -F'\t' -v ref="refs/heads/$branch" '$2 == ref {print $1; exit}')"
+  [ -n "$tip" ] || fail "'$remote' has no branch '$branch' (it lists $n other branch(es))"
+  case "$tip" in "$sha"*) verified "$sha is the tip of $remote/$branch";; esac
+  if ! git -C "$repo" cat-file -e "$tip^{commit}" 2>/dev/null; then
+    git -C "$repo" fetch -q "$remote" "refs/heads/$branch" 2>"$TMP_DIR/err" ||
+      undet "could not fetch $remote/$branch (git: $(first_line "$TMP_DIR/err"))"
+    fetched="$(git -C "$repo" rev-parse -q --verify FETCH_HEAD 2>/dev/null)"
+    # Control: what we fetched must be the tip the remote just listed.
+    [ "$fetched" = "$tip" ] || undet "$remote/$branch moved while checking (listed ${tip:0:12}, fetched ${fetched:-nothing}); run again"
+  fi
+  # Control: the ancestry query must accept the tip as its own ancestor.
+  git -C "$repo" merge-base --is-ancestor "$tip" "$tip" 2>/dev/null ||
+    undet "git's ancestry query failed its control (the tip is not its own ancestor), so it cannot answer for $sha"
+  shallow="$(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null)"
+  full="$(git -C "$repo" rev-parse --verify "$sha^{commit}" 2>"$TMP_DIR/err")"
+  if [ -z "$full" ]; then
+    case "$(cat "$TMP_DIR/err")" in *mbiguous*) undet "$sha is ambiguous in $repo; give more characters";; esac
+    [ "$shallow" = false ] ||
+      undet "$sha is not in this shallow clone, so it cannot be proven either way (git fetch --unshallow, then run again)"
+    fail "$sha is not on $remote/$branch (tip ${tip:0:12}): this repository has no such commit"
+  fi
+  git -C "$repo" merge-base --is-ancestor "$full" "$tip" 2>/dev/null; rc=$?
+  case "$rc" in
+    0) verified "$sha is on $remote/$branch (tip ${tip:0:12})" ;;
+    1) [ "$shallow" = false ] ||
+         undet "$sha is not within this shallow clone's history, so it cannot be proven either way (git fetch --unshallow)"
+       fail "$sha is not on $remote/$branch (tip ${tip:0:12}): not pushed, not merged, or merged as a new commit (squash or rebase)" ;;
+    *) undet "git merge-base failed (exit $rc)" ;;
+  esac
+}
+
+self_test() {
+  local me T S ok=0 bad=0 skipped=0 sha_a sha_b sha_c sha_side unknown rc
+  case "$0" in /*) me=$0 ;; *) me="$PWD/$0" ;; esac
+  unset ENDSTATE_TIMEOUT ENDSTATE_REMOTE ENDSTATE_CONTROL_URL ENDSTATE_CONTROL_TEXT ENDSTATE_STUB_BARE \
+    GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+  SELFTEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/endstate-selftest.XXXXXX")" || { echo "self-test: no temp dir"; return 2; }
+  T=$SELFTEST_DIR S="$T/stub"
+  mkdir -p "$S" "$T/stub-grep-yes" "$T/stub-grep-no" "$T/stub-sha" "$T/stub-git" "$T/plain"
+  : >"$T/curl.log"
+
+  # An offline stand-in for curl: logs every call, answers only endstate.invalid URLs, honours -o and -w.
+  cat >"$S/curl" <<'EOF'
+#!/bin/sh
+out=/dev/stdout fmt='' url=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift ;;
+    -w) fmt=$2; shift ;;
+    --max-time|--proto|--proto-redir) shift ;;
+    -*) ;;
+    *) url=$1 ;;
+  esac
+  shift
+done
+echo "$url" >>"$ENDSTATE_STUB_LOG"
+code=200 body='<html><body>endstate-stub-page</body></html>'
+case "$url" in
+  *://endstate.invalid/ok|*://endstate.invalid/control) ;;
+  *://endstate.invalid/soft404) body='<html><body>Sorry, that page was not found</body></html>' ;;
+  *://endstate.invalid/missing) code=404 body='Not Found' ;;
+  *://endstate.invalid/empty) body='' ;;
+  *://endstate.invalid/nostatus) code=000 body='' ;;
+  *://endstate.invalid/refused) echo 'curl: (7) Failed to connect to endstate.invalid port 80: Connection refused' >&2; exit 7 ;;
+  *://endstate.invalid/timeout) echo 'curl: (28) Operation timed out' >&2; exit 28 ;;
+  *) echo 'curl: (6) Could not resolve host (the stub answers only endstate.invalid)' >&2; exit 6 ;;
+esac
+printf '%s' "$body" >"$out"
+if [ -n "${ENDSTATE_STUB_BARE:-}" ]; then printf '%s' "$code"; else printf '%s' "$fmt" | sed "s/%{http_code}/$code/"; fi
+EOF
+  cat >"$T/stub-grep-yes/grep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  cat >"$T/stub-grep-no/grep" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+  cat >"$T/stub-sha/sha256sum" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+printf '%064d  -\n' 0
+EOF
+  cp "$T/stub-sha/sha256sum" "$T/stub-sha/shasum"; cp "$T/stub-sha/sha256sum" "$T/stub-sha/openssl"
+  cat >"$T/stub-git/git" <<'EOF'
+#!/bin/sh
+for a in "$@"; do [ "$a" = merge-base ] && exit 1; done
+exec "$ENDSTATE_REAL_GIT" "$@"
+EOF
+  chmod +x "$S/curl" "$T/stub-grep-yes/grep" "$T/stub-grep-no/grep" "$T"/stub-sha/* "$T/stub-git/git"
+
+  run() {  # <PATH prefix> <args...> -> "<exit> <first word> <requests the stub served>"
+    local dir=$1 out code before after; shift
+    before="$(wc -l <"$T/curl.log" | tr -d ' ')"
+    out="$(PATH="${dir:+$dir:}$PATH" ENDSTATE_STUB_LOG="$T/curl.log" "$BASH" "$me" "$@" 2>/dev/null)"; code=$?
+    after="$(wc -l <"$T/curl.log" | tr -d ' ')"
+    printf '%s %s %s' "$code" "${out%%:*}" "$((after - before))"
+  }
+  check() {  # <want> <name> <PATH prefix> <args...>
+    local want=$1 name=$2 got; shift 2
+    got="$(run "$@")"
+    if [ "$got" = "$want" ]; then ok=$((ok + 1)); printf '  ok    %s\n' "$name"
+    else bad=$((bad + 1)); printf '  FAIL  %s (got "%s", want "%s")\n' "$name" "$got" "$want"; fi
+  }
+
+  echo "-- http (stub curl: no network)"
+  local U=http://endstate.invalid
+  check "0 VERIFIED 1" "200 with its page text passes" "$S" http "$U/ok" 200 endstate-stub-page
+  check "1 FAIL 1" "200 without the text fails (the soft-404 shape)" "$S" http "$U/soft404" 200 endstate-stub-page
+  check "1 FAIL 1" "a 404 claimed as 200 fails" "$S" http "$U/missing" 200
+  check "0 VERIFIED 1" "a 404 claimed as 404 passes (two-sided)" "$S" http "$U/missing" 404
+  check "0 VERIFIED 1" "a status-only check passes" "$S" http "$U/ok" 200
+  check "1 FAIL 1" "an empty 200 body fails when text is required" "$S" http "$U/empty" 200 endstate-stub-page
+  check "2 UNDETERMINED 1" "a refused connection is UNDETERMINED, not FAIL or OK" "$S" http "$U/refused" 200
+  check "2 UNDETERMINED 1" "a timeout is UNDETERMINED" "$S" http "$U/timeout" 200
+  check "2 UNDETERMINED 1" "no HTTP status (000) is UNDETERMINED" "$S" http "$U/nostatus" 200
+  export ENDSTATE_STUB_BARE=1
+  check "2 UNDETERMINED 1" "curl output without the status marker trips the control" "$S" http "$U/ok" 200 endstate-stub-page
+  unset ENDSTATE_STUB_BARE
+  check "2 UNDETERMINED 1" "a matcher that always says yes trips the control" \
+    "$T/stub-grep-yes:$S" http "$U/soft404" 200 endstate-stub-page
+  check "2 UNDETERMINED 1" "a matcher that always says no trips the control" \
+    "$T/stub-grep-no:$S" http "$U/ok" 200 endstate-stub-page
+  check "2 UNDETERMINED 0" "an empty TEXT is refused before fetching" "$S" http "$U/ok" 200 ""
+  check "2 UNDETERMINED 0" "a two-line TEXT is refused (grep would OR its lines)" "$S" http "$U/soft404" 200 "zz-absent${NL}Sorry"
+  check "2 UNDETERMINED 0" "a malformed CODE is refused" "$S" http "$U/ok" 2OO
+  check "2 UNDETERMINED 0" "a non-http URL is refused" "$S" http file:///etc/hosts 200
+  export ENDSTATE_TIMEOUT=soon
+  check "2 UNDETERMINED 0" "a non-numeric timeout is refused" "$S" http "$U/ok" 200
+  unset ENDSTATE_TIMEOUT
+
+  echo "-- --control (stub curl)"
+  export ENDSTATE_CONTROL_URL="$U/control" ENDSTATE_CONTROL_TEXT=endstate-stub-page
+  check "0 VERIFIED 1" "--control passes when its page is right" "$S" --control
+  export ENDSTATE_CONTROL_URL="$U/soft404"
+  check "1 FAIL 1" "--control fails when its page lacks the text" "$S" --control
+  export ENDSTATE_CONTROL_URL="$U/refused"
+  check "2 UNDETERMINED 1" "--control is UNDETERMINED when it cannot connect" "$S" --control
+  unset ENDSTATE_CONTROL_URL ENDSTATE_CONTROL_TEXT
+
+  echo "-- file"
+  printf 'abc' >"$T/abc.txt"; printf 'abc\n' >"$T/abc-newline.txt"
+  check "0 VERIFIED 0" "the exact sha256 passes" "" file "$T/abc.txt" "$ABC_SHA256"
+  check "0 VERIFIED 0" "an upper-case sha256 passes" "" file "$T/abc.txt" "$(printf '%s' "$ABC_SHA256" | tr 'a-f' 'A-F')"
+  check "1 FAIL 0" "one extra newline is a different file" "" file "$T/abc-newline.txt" "$ABC_SHA256"
+  check "1 FAIL 0" "a missing file fails" "" file "$T/zz-missing.txt" "$ABC_SHA256"
+  check "1 FAIL 0" "a directory fails" "" file "$T/plain" "$ABC_SHA256"
+  check "2 UNDETERMINED 0" "a short hash is refused" "" file "$T/abc.txt" "${ABC_SHA256:0:8}"
+  check "2 UNDETERMINED 0" "a broken hasher trips the control" "$T/stub-sha" file "$T/abc.txt" "$ABC_SHA256"
+
+  echo "-- git (local bare remotes: no network)"
+  if command -v git >/dev/null 2>&1; then
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null ENDSTATE_REAL_GIT
+    ENDSTATE_REAL_GIT="$(command -v git)"
+    g() { git -C "$1" -c user.name=endstate-selftest -c user.email=selftest -c commit.gpgsign=false \
+      -c core.hooksPath=/dev/null "${@:2}"; }
+    {
+      git -c init.defaultBranch=main init -q --bare "$T/origin.git"
+      git -c init.defaultBranch=main init -q "$T/work"
+      g "$T/work" remote add origin "$T/origin.git"
+      echo a >"$T/work/a.txt"; g "$T/work" add a.txt; g "$T/work" commit -qm a
+      echo b >"$T/work/b.txt"; g "$T/work" add b.txt; g "$T/work" commit -qm b
+      g "$T/work" push -q origin HEAD:refs/heads/main
+      g "$T/work" checkout -q -b side
+      echo s >"$T/work/s.txt"; g "$T/work" add s.txt; g "$T/work" commit -qm s
+      g "$T/work" push -q origin HEAD:refs/heads/feature/side
+      g "$T/work" checkout -q -
+      echo c >"$T/work/c.txt"; g "$T/work" add c.txt; g "$T/work" commit -qm c
+      git clone -q --depth 1 -b main "file://$T/origin.git" "$T/shallow"
+      git -c init.defaultBranch=main init -q --bare "$T/empty.git"
+      git clone -q "$T/empty.git" "$T/emptywork"
+      git -c init.defaultBranch=main init -q "$T/gone"
+      g "$T/gone" remote add origin "$T/zz-no-such-remote.git"
+    } >/dev/null 2>&1
+    sha_a="$(g "$T/work" rev-parse HEAD~2 2>/dev/null)"; sha_b="$(g "$T/work" rev-parse HEAD~1 2>/dev/null)"
+    sha_c="$(g "$T/work" rev-parse HEAD 2>/dev/null)"; sha_side="$(g "$T/work" rev-parse side 2>/dev/null)"
+    unknown="$(printf '%040d' 0 | tr 0 f)"
+    if [ -n "$sha_a" ] && [ -n "$sha_b" ] && [ -n "$sha_c" ] && [ -n "$sha_side" ]; then
+      ok=$((ok + 1)); echo "  ok    the test repositories were built"
+    else bad=$((bad + 1)); echo "  FAIL  the test repositories were not built"; fi
+    check "0 VERIFIED 0" "the pushed tip is on main" "" git "$T/work" main "$sha_b"
+    check "0 VERIFIED 0" "an older pushed commit is on main" "" git "$T/work" main "$sha_a"
+    check "0 VERIFIED 0" "a short SHA works" "" git "$T/work" main "${sha_a:0:10}"
+    check "0 VERIFIED 0" "a branch name with a slash works" "" git "$T/work" feature/side "$sha_side"
+    check "1 FAIL 0" "a commit that is only on another branch is not on main" "" git "$T/work" main "$sha_side"
+    check "1 FAIL 0" "a local commit that was never pushed fails" "" git "$T/work" main "$sha_c"
+    check "1 FAIL 0" "a commit that exists nowhere fails" "" git "$T/work" main "$unknown"
+    check "1 FAIL 0" "a branch the remote does not have fails" "" git "$T/work" zz-no-such-branch "$sha_b"
+    check "2 UNDETERMINED 0" "an unreachable remote is UNDETERMINED" "" git "$T/gone" main "$sha_b"
+    check "2 UNDETERMINED 0" "a remote with no branches is UNDETERMINED (empty answer)" "" git "$T/emptywork" main "$sha_b"
+    check "0 VERIFIED 0" "a shallow clone can still prove its tip" "" git "$T/shallow" main "$sha_b"
+    check "2 UNDETERMINED 0" "a shallow clone cannot judge an older commit" "" git "$T/shallow" main "$sha_a"
+    check "2 UNDETERMINED 0" "a broken ancestry query trips the control" "$T/stub-git" git "$T/work" main "$sha_a"
+    export GIT_CEILING_DIRECTORIES="$T"
+    check "2 UNDETERMINED 0" "a directory that is not a repository is UNDETERMINED" "" git "$T/plain" main "$sha_b"
+    unset GIT_CEILING_DIRECTORIES
+    check "2 UNDETERMINED 0" "a malformed SHA is refused" "" git "$T/work" main not-a-sha
+  else
+    skipped=1; echo "  SKIP  git is not installed: the git checks were NOT run"
+  fi
+
+  echo "-- usage"
+  check "2 UNDETERMINED 0" "an unknown check is UNDETERMINED" "" bogus
+  check "2 UNDETERMINED 0" "missing arguments are UNDETERMINED" "" http
+  "$BASH" "$me" --help >/dev/null 2>&1; rc=$?
+  if [ "$rc" = 0 ]; then ok=$((ok + 1)); echo "  ok    --help exits 0"
+  else bad=$((bad + 1)); echo "  FAIL  --help exits 0 (got $rc)"; fi
+
+  if [ "$bad" -ne 0 ]; then echo "self-test: FAIL ($bad of $((ok + bad)) checks failed)"; return 1; fi
+  if [ "$skipped" -ne 0 ]; then echo "self-test: INCOMPLETE ($ok checks passed, some skipped)"; return 2; fi
+  echo "self-test: PASS ($ok checks)"
+}
+
+main() {
+  case "${1:-}" in
+    http) shift
+      if [ $# -lt 2 ] || [ $# -gt 3 ]; then usage_error "http takes URL CODE [TEXT]"; fi
+      http_check "" "$@" ;;
+    file) shift; [ $# -eq 2 ] || usage_error "file takes PATH SHA256"; file_check "$@" ;;
+    git) shift; [ $# -eq 3 ] || usage_error "git takes REPO BRANCH SHA"; git_check "$@" ;;
+    --control) [ $# -eq 1 ] || usage_error "--control takes no arguments"
+      http_check "control: " "${ENDSTATE_CONTROL_URL:-https://example.com/}" 200 "${ENDSTATE_CONTROL_TEXT:-Example Domain}" ;;
+    --self-test) self_test; exit $? ;;
+    -h|--help|help) usage; exit 0 ;;
+    -V|--version) echo "endstate $VERSION"; exit 0 ;;
+    '') usage_error "no check given" ;;
+    *) usage_error "unknown check '$1'" ;;
+  esac
+}
+
+main "$@"

@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint and offline self-test (every bash on the runner, including macOS /bin/bash 3.2)
+        run: tests/run.sh
+
+      - name: Live control (one real HTTPS check that must pass)
+        run: ./endstate --control
