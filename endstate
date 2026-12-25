@@ -169,7 +169,7 @@ git_check() {  # <repo> <branch> <sha>
   git -C "$repo" merge-base --is-ancestor "$tip" "$tip" 2>/dev/null ||
     undet "git's ancestry query failed its control (the tip is not its own ancestor), so it cannot answer for $sha"
   # A tag or branch may be named like a short id ("deadbee"), and git would answer for that name instead.
-  [ -z "$(git -C "$repo" rev-parse --symbolic-full-name "$sha" 2>/dev/null)" ] ||
+  [ -z "$(git -C "$repo" rev-parse -q --verify --symbolic-full-name "$sha" 2>/dev/null)" ] ||
     undet "'$sha' is also the name of a tag or branch in $repo; give the full commit id"
   shallow="$(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null)"
   full="$(git -C "$repo" rev-parse --verify "$sha^{commit}" 2>"$TMP_DIR/err")"
@@ -345,6 +345,7 @@ EOF
     check "1 FAIL 0" "a commit that is only on another branch is not on main" "" git "$T/work" main "$sha_side"
     check "1 FAIL 0" "a local commit that was never pushed fails" "" git "$T/work" main "$sha_c"
     check "1 FAIL 0" "a commit that exists nowhere fails" "" git "$T/work" main "$unknown"
+    check "1 FAIL 0" "a short SHA that exists nowhere fails" "" git "$T/work" main "${unknown:0:10}"
     check "1 FAIL 0" "a branch the remote does not have fails" "" git "$T/work" zz-no-such-branch "$sha_b"
     check "2 UNDETERMINED 0" "an unreachable remote is UNDETERMINED" "" git "$T/gone" main "$sha_b"
     check "2 UNDETERMINED 0" "a remote with no branches is UNDETERMINED (empty answer)" "" git "$T/emptywork" main "$sha_b"
