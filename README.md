@@ -7,6 +7,9 @@ machine already has. Each run answers one question, prints one line, and exits `
 or `2` UNDETERMINED. Every check runs a known-positive control in the same breath, so a broken check
 cannot pass for an answer.
 
+**For** anyone who lets an AI agent or a script report that work is finished. **Status, 2026-12-24:** version 1.0.0,
+tested in CI on Ubuntu and macOS (bash 3.2 and newer).
+
 ## Why
 
 AI agents report success they didn't get, and reviewers (people and models alike) tend to believe
@@ -25,13 +28,17 @@ The checks agents run on themselves are weak too, because an empty result and a 
 ## 60-second quickstart
 
 ```sh
-# from a copy of this repository
+git clone https://github.com/RIPRODUCTIONS/endstate && cd endstate
 ./endstate --self-test      # offline, about two seconds: every check, in both directions
 ./endstate --control        # one live check that must pass
 ./endstate http https://example.com 200 "Example Domain"
 
-install -m 0755 endstate ~/.local/bin/endstate   # optional: it is one file, put it anywhere on PATH
+# optional: it is one file, put it anywhere on PATH
+mkdir -p ~/.local/bin && install -m 0755 endstate ~/.local/bin/endstate
 ```
+
+To take it back, delete that one file. `endstate` keeps no data and no settings file: it writes only to a temp
+folder that it removes, and `git` checks may fetch the branch's commits into the repository you name.
 
 ## Checks
 
@@ -109,7 +116,9 @@ Before you say "done", "live", "deployed", "sent" or "merged", prove it with `en
 
 `tests/run.sh` runs `bash -n`, shellcheck when it is installed, and the self-test under every distinct
 bash on the machine (on macOS that includes `/bin/bash` 3.2). `tests/run.sh --live` adds `endstate --control`.
-CI runs both on Ubuntu and macOS.
+CI runs both on Ubuntu and macOS. There is nothing to deploy: a release is the `endstate` file on `main`.
+
+Found a security problem? See [SECURITY.md](SECURITY.md).
 
 ## More
 
