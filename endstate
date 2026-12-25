@@ -138,6 +138,8 @@ git_check() {  # <repo> <branch> <sha>
   case "$sha" in ''|*[!0-9a-f]*) undet "SHA must be a hex commit id, got '$3'";; esac
   if [ "${#sha}" -lt 7 ] || [ "${#sha}" -gt 64 ]; then undet "SHA must be 7 to 64 hex characters, got '$3'"; fi
   command -v git >/dev/null 2>&1 || undet "git is not installed"
+  # Inside a git hook these point at the hook's repository and would win over REPO.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
   [ -d "$repo" ] || undet "$repo is not a directory"
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || undet "$repo is not a git repository"
   git -C "$repo" check-ref-format --branch "$branch" >/dev/null 2>&1 || undet "'$branch' is not a valid branch name"
@@ -166,6 +168,9 @@ git_check() {  # <repo> <branch> <sha>
   # Control: the ancestry query must accept the tip as its own ancestor.
   git -C "$repo" merge-base --is-ancestor "$tip" "$tip" 2>/dev/null ||
     undet "git's ancestry query failed its control (the tip is not its own ancestor), so it cannot answer for $sha"
+  # A tag or branch may be named like a short id ("deadbee"), and git would answer for that name instead.
+  [ -z "$(git -C "$repo" rev-parse --symbolic-full-name "$sha" 2>/dev/null)" ] ||
+    undet "'$sha' is also the name of a tag or branch in $repo; give the full commit id"
   shallow="$(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null)"
   full="$(git -C "$repo" rev-parse --verify "$sha^{commit}" 2>"$TMP_DIR/err")"
   if [ -z "$full" ]; then
@@ -349,6 +354,11 @@ EOF
     export GIT_CEILING_DIRECTORIES="$T"
     check "2 UNDETERMINED 0" "a directory that is not a repository is UNDETERMINED" "" git "$T/plain" main "$sha_b"
     unset GIT_CEILING_DIRECTORIES
+    g "$T/work" tag deadbee "$sha_a" >/dev/null 2>&1
+    check "2 UNDETERMINED 0" "a tag named like a short SHA is not taken for a commit" "" git "$T/work" main deadbee
+    export GIT_DIR="$T/work/.git"  # as inside a git hook
+    check "2 UNDETERMINED 0" "GIT_DIR from a hook does not replace REPO" "" git "$T/gone" main "$sha_a"
+    unset GIT_DIR
     check "2 UNDETERMINED 0" "a malformed SHA is refused" "" git "$T/work" main not-a-sha
   else
     skipped=1; echo "  SKIP  git is not installed: the git checks were NOT run"

@@ -5,7 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
-MIN_CHECKS=46  # the self-test's check count today; fewer ok lines means checks went missing
+MIN_CHECKS=48  # the self-test's check count today; fewer ok lines means checks went missing
 status=0
 failed() { echo "FAIL: $*"; status=1; }
 
@@ -33,8 +33,8 @@ for b in "$(command -v bash)" /bin/bash; do
   printf '%s\n' "$out"
   n="$(printf '%s\n' "$out" | grep -c '^  ok ')"
   if [ "$rc" -ne 0 ]; then failed "self-test under bash $v exited $rc"
-  elif printf '%s\n' "$out" | grep -Eq '^ *(FAIL|SKIP)'; then failed "self-test under bash $v printed FAIL or SKIP lines"
-  elif ! printf '%s\n' "$out" | grep -q '^self-test: PASS'; then failed "self-test under bash $v printed no PASS line"
+  elif grep -Eq '^ *(FAIL|SKIP)' <<<"$out"; then failed "self-test under bash $v printed FAIL or SKIP lines"
+  elif ! grep -q '^self-test: PASS' <<<"$out"; then failed "self-test under bash $v printed no PASS line"
   elif [ "$n" -lt "$MIN_CHECKS" ]; then failed "only $n checks passed under bash $v (want at least $MIN_CHECKS)"
   fi
 done
