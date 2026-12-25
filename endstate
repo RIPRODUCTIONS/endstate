@@ -131,6 +131,15 @@ file_check() {  # <path> <sha256>
   verified "$p sha256 matches ($size bytes)"
 }
 
+# <repo> <hex id or prefix>: each commit whose id, or whose annotated tag's id, starts with it; one per line.
+# Asks for objects only: plain rev-parse would also answer for a tag or branch that is named "deadbee".
+commits_with_id() {
+  local id
+  git -C "$1" rev-parse --disambiguate="$2" 2>/dev/null | while IFS= read -r id; do
+    git -C "$1" rev-parse -q --verify "$id^{commit}" 2>/dev/null
+  done | sort -u
+}
+
 git_check() {  # <repo> <branch> <sha>
   local repo=$1 branch=$2 sha remote out rc n tip fetched full shallow
   remote="${ENDSTATE_REMOTE:-origin}"
@@ -138,8 +147,11 @@ git_check() {  # <repo> <branch> <sha>
   case "$sha" in ''|*[!0-9a-f]*) undet "SHA must be a hex commit id, got '$3'";; esac
   if [ "${#sha}" -lt 7 ] || [ "${#sha}" -gt 64 ]; then undet "SHA must be 7 to 64 hex characters, got '$3'"; fi
   command -v git >/dev/null 2>&1 || undet "git is not installed"
-  # Inside a git hook these point at the hook's repository and would win over REPO.
-  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE
+  # Inside a git hook these describe the hook's repository and would win over REPO. The list is git's own
+  # (rev-parse --local-env-vars), minus GIT_CONFIG_COUNT, which people set on purpose to reach a remote.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_NAMESPACE GIT_CONFIG \
+    GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_IMPLICIT_WORK_TREE GIT_GRAFT_FILE \
+    GIT_NO_REPLACE_OBJECTS GIT_REPLACE_REF_BASE GIT_PREFIX GIT_SHALLOW_FILE
   [ -d "$repo" ] || undet "$repo is not a directory"
   git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 || undet "$repo is not a git repository"
   git -C "$repo" check-ref-format --branch "$branch" >/dev/null 2>&1 || undet "'$branch' is not a valid branch name"
@@ -168,13 +180,13 @@ git_check() {  # <repo> <branch> <sha>
   # Control: the ancestry query must accept the tip as its own ancestor.
   git -C "$repo" merge-base --is-ancestor "$tip" "$tip" 2>/dev/null ||
     undet "git's ancestry query failed its control (the tip is not its own ancestor), so it cannot answer for $sha"
-  # A tag or branch may be named like a short id ("deadbee"), and git would answer for that name instead.
-  [ -z "$(git -C "$repo" rev-parse -q --verify --symbolic-full-name "$sha" 2>/dev/null)" ] ||
-    undet "'$sha' is also the name of a tag or branch in $repo; give the full commit id"
+  # Control: the id lookup must find the tip by its own id.
+  [ "$(commits_with_id "$repo" "$tip")" = "$tip" ] ||
+    undet "git's id lookup failed its control (it did not find the tip), so it cannot answer for $sha"
   shallow="$(git -C "$repo" rev-parse --is-shallow-repository 2>/dev/null)"
-  full="$(git -C "$repo" rev-parse --verify "$sha^{commit}" 2>"$TMP_DIR/err")"
+  full="$(commits_with_id "$repo" "$sha")"
+  case "$full" in *"$NL"*) undet "$sha is ambiguous in $repo; give more characters";; esac
   if [ -z "$full" ]; then
-    case "$(cat "$TMP_DIR/err")" in *mbiguous*) undet "$sha is ambiguous in $repo; give more characters";; esac
     [ "$shallow" = false ] ||
       undet "$sha is not in this shallow clone, so it cannot be proven either way (git fetch --unshallow, then run again)"
     fail "$sha is not on $remote/$branch (tip ${tip:0:12}): this repository has no such commit"
@@ -356,10 +368,21 @@ EOF
     check "2 UNDETERMINED 0" "a directory that is not a repository is UNDETERMINED" "" git "$T/plain" main "$sha_b"
     unset GIT_CEILING_DIRECTORIES
     g "$T/work" tag deadbee "$sha_a" >/dev/null 2>&1
-    check "2 UNDETERMINED 0" "a tag named like a short SHA is not taken for a commit" "" git "$T/work" main deadbee
+    check "1 FAIL 0" "a tag named like a short SHA is not taken for a commit" "" git "$T/work" main deadbee
+    g "$T/work" branch deadbee "$sha_a" >/dev/null 2>&1
+    check "1 FAIL 0" "nor are a tag and a branch that share such a name" "" git "$T/work" main deadbee
+    g "$T/work" tag "${sha_a:0:10}" "$sha_side" >/dev/null 2>&1
+    check "0 VERIFIED 0" "a short SHA means its commit, even when a tag has that name" "" git "$T/work" main "${sha_a:0:10}"
+    g "$T/work" tag "$sha_a" "$sha_side" >/dev/null 2>&1
+    check "0 VERIFIED 0" "so does a full SHA" "" git "$T/work" main "$sha_a"
+    g "$T/work" tag -a -m x annotated "$sha_a" >/dev/null 2>&1
+    check "0 VERIFIED 0" "an annotated tag's own id stands for its commit" "" git "$T/work" main "$(g "$T/work" rev-parse annotated)"
     export GIT_DIR="$T/work/.git"  # as inside a git hook
     check "2 UNDETERMINED 0" "GIT_DIR from a hook does not replace REPO" "" git "$T/gone" main "$sha_a"
     unset GIT_DIR
+    export GIT_CONFIG_PARAMETERS="'url.$T/origin.git.insteadof'='$T/zz-no-such-remote.git'"  # as in a hook under git -c
+    check "2 UNDETERMINED 0" "git -c settings from a hook do not replace REPO's remote" "" git "$T/gone" main "$sha_a"
+    unset GIT_CONFIG_PARAMETERS
     check "2 UNDETERMINED 0" "a malformed SHA is refused" "" git "$T/work" main not-a-sha
   else
     skipped=1; echo "  SKIP  git is not installed: the git checks were NOT run"

@@ -5,7 +5,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
 
-MIN_CHECKS=49  # the self-test's check count today; fewer ok lines means checks went missing
+MIN_CHECKS=54  # the self-test's check count today; fewer ok lines means checks went missing
 status=0
 failed() { echo "FAIL: $*"; status=1; }
 
